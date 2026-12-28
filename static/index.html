@@ -1,0 +1,138 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>請求書PDF → Excel 一覧化</title>
+<style>
+  :root { --blue:#1f6feb; --bg:#f6f8fa; --line:#d0d7de; --warn:#fff1e5; --warnText:#b35900; --ok:#1a7f37; }
+  * { box-sizing:border-box; }
+  body { margin:0; font-family:"Hiragino Sans","Noto Sans JP","Yu Gothic",sans-serif; background:var(--bg); color:#1f2328; }
+  header { background:#fff; border-bottom:1px solid var(--line); padding:16px 24px; }
+  header h1 { margin:0; font-size:20px; }
+  header p { margin:4px 0 0; color:#57606a; font-size:13px; }
+  main { max-width:1080px; margin:24px auto; padding:0 16px; }
+  .card { background:#fff; border:1px solid var(--line); border-radius:10px; padding:20px; margin-bottom:16px; }
+  #drop { border:2px dashed var(--line); border-radius:10px; padding:36px; text-align:center; cursor:pointer; transition:.15s; }
+  #drop.over { border-color:var(--blue); background:#eef5ff; }
+  #drop strong { display:block; font-size:16px; margin-bottom:6px; }
+  #drop span { color:#57606a; font-size:13px; }
+  button { background:var(--blue); color:#fff; border:0; border-radius:6px; padding:10px 18px; font-size:14px; cursor:pointer; }
+  button:disabled { background:#8c959f; cursor:default; }
+  .row { display:flex; gap:12px; align-items:center; flex-wrap:wrap; margin-top:14px; }
+  .stats { display:flex; gap:12px; flex-wrap:wrap; }
+  .stat { flex:1; min-width:150px; background:var(--bg); border-radius:8px; padding:12px 14px; }
+  .stat b { display:block; font-size:22px; margin-top:2px; }
+  .stat.warn b { color:var(--warnText); }
+  table { width:100%; border-collapse:collapse; font-size:13px; }
+  th, td { border-bottom:1px solid var(--line); padding:8px 6px; text-align:left; white-space:nowrap; }
+  th { background:var(--bg); }
+  td.num { text-align:right; }
+  tr.bad td { background:var(--warn); }
+  .scroll { overflow-x:auto; }
+  h2 { font-size:15px; margin:0 0 12px; }
+  .issue { color:var(--warnText); }
+  .muted { color:#57606a; font-size:12px; }
+  #files li { font-size:13px; }
+  .hidden { display:none; }
+</style>
+</head>
+<body>
+<header>
+  <h1>請求書PDF → Excel 一覧化</h1>
+  <p>PDFをまとめて読み込み、一覧・請求元別の集計・要確認リストをExcelで作ります。</p>
+</header>
+<main>
+  <div class="card">
+    <div id="drop">
+      <strong>ここに請求書PDFをドラッグ＆ドロップ</strong>
+      <span>またはクリックして選択（50件まで・1件10MBまで）</span>
+      <input id="picker" type="file" accept="application/pdf" multiple hidden>
+    </div>
+    <ul id="files"></ul>
+    <div class="row">
+      <button id="run" disabled>読み取る</button>
+      <span class="muted">アップロードしたPDFは保存しません。作ったExcelは30分で消えます。</span>
+    </div>
+  </div>
+
+  <div id="result" class="hidden">
+    <div class="card">
+      <div class="stats">
+        <div class="stat">読み取った請求書<b id="sCount">0件</b></div>
+        <div class="stat">合計金額<b id="sTotal">0円</b></div>
+        <div class="stat warn">要確認<b id="sIssues">0件</b></div>
+      </div>
+      <div class="row"><button id="dl">Excelをダウンロード</button></div>
+    </div>
+    <div class="card" id="issueCard">
+      <h2>要確認</h2>
+      <ul id="issues"></ul>
+    </div>
+    <div class="card">
+      <h2>一覧</h2>
+      <div class="scroll"><table id="table"></table></div>
+    </div>
+    <div class="card">
+      <h2>請求元別</h2>
+      <div class="scroll"><table id="vendors"></table></div>
+    </div>
+  </div>
+</main>
+<script>
+const $ = (id) => document.getElementById(id);
+let chosen = [], resultId = null;
+const yen = (n) => (typeof n === "number" ? n.toLocaleString("ja-JP") : (n || ""));
+const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+
+function setFiles(list) {
+  chosen = [...list].filter((f) => f.name.toLowerCase().endsWith(".pdf"));
+  $("files").innerHTML = chosen.map((f) => `<li>${esc(f.name)}</li>`).join("");
+  $("run").disabled = chosen.length === 0;
+}
+$("drop").onclick = () => $("picker").click();
+$("picker").onchange = (e) => setFiles(e.target.files);
+["dragover", "dragenter"].forEach((t) => $("drop").addEventListener(t, (e) => { e.preventDefault(); $("drop").classList.add("over"); }));
+["dragleave", "drop"].forEach((t) => $("drop").addEventListener(t, (e) => { e.preventDefault(); $("drop").classList.remove("over"); }));
+$("drop").addEventListener("drop", (e) => setFiles(e.dataTransfer.files));
+
+$("run").onclick = async () => {
+  $("run").disabled = true; $("run").textContent = "読み取り中…";
+  const fd = new FormData();
+  chosen.forEach((f) => fd.append("files", f));
+  try {
+    const res = await fetch("/api/convert", { method: "POST", body: fd });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.detail || "読み取りに失敗しました");
+    show(data);
+  } catch (err) {
+    alert(err.message);
+  } finally {
+    $("run").disabled = false; $("run").textContent = "読み取る";
+  }
+};
+$("dl").onclick = () => { if (resultId) location.href = `/api/download/${resultId}`; };
+
+function show(d) {
+  resultId = d.id;
+  const all = [...d.issues, ...d.errors.map((e) => ({ 行: "-", ...e }))];
+  $("sCount").textContent = `${d.rows.length}件`;
+  $("sTotal").textContent = `${yen(d.total)}円`;
+  $("sIssues").textContent = `${all.length}件`;
+  $("issues").innerHTML = all.length
+    ? all.map((i) => `<li class="issue">${i.行 === "-" ? "" : i.行 + "行目 "}${esc(i.ファイル)}：${esc(i.理由)}</li>`).join("")
+    : "<li>問題は見つかりませんでした</li>";
+  const bad = new Set(d.issues.map((i) => i.行));
+  const cols = ["ファイル", "請求書番号", "請求日", "請求元", "小計", "消費税", "合計"];
+  const money = new Set(["小計", "消費税", "合計"]);
+  $("table").innerHTML = `<tr><th>No</th>${cols.map((c) => `<th>${c}</th>`).join("")}</tr>` +
+    d.rows.map((r, i) => `<tr class="${bad.has(i + 1) ? "bad" : ""}"><td>${i + 1}</td>${cols.map((c) =>
+      `<td class="${money.has(c) ? "num" : ""}">${money.has(c) ? yen(r[c]) : esc(r[c])}</td>`).join("")}</tr>`).join("");
+  $("vendors").innerHTML = "<tr><th>請求元</th><th>件数</th><th>合計金額</th></tr>" +
+    d.by_vendor.map((v) => `<tr><td>${esc(v.請求元)}</td><td class="num">${v.件数}</td><td class="num">${yen(v.合計金額)}</td></tr>`).join("");
+  $("result").classList.remove("hidden");
+  $("result").scrollIntoView({ behavior: "smooth" });
+}
+</script>
+</body>
+</html>
